@@ -35,15 +35,28 @@ HubSpot Manager simplifies the workflow of working with HubSpot CMS files by pro
    cd manager
    ```
 
-2. Make the script executable:
+2. Install and run using Make:
    ```bash
-   chmod +x hubspot-manager.sh
+   make install   # Setup and check dependencies
+   make run       # Start the manager
    ```
 
-3. Run the manager:
+   Or manually:
    ```bash
+   chmod +x hubspot-manager.sh
    ./hubspot-manager.sh
    ```
+
+### Make Commands
+
+| Command | Description |
+|---------|-------------|
+| `make run` | Start HubSpot Manager |
+| `make install` | Make script executable and check dependencies |
+| `make check` | Verify all dependencies are installed |
+| `make clean` | Remove generated files (db/, paths-config.json) |
+| `make reset` | Full reset including src/ folder |
+| `make help` | Show all available commands |
 
 ## Quick Start
 
@@ -115,6 +128,22 @@ When running in a Git repository, HubSpot Manager provides:
 - **Commit prompts** - After fetching updates, you're prompted to commit changes
 - **Deploy commits** - Successful deploys are committed with your message
 - **Change detection** - Only modified files are uploaded during deploy
+
+## Deploy File Filter
+
+During deploy, the following files are automatically ignored:
+
+| Pattern | Description |
+|---------|-------------|
+| `.DS_Store` | macOS folder metadata |
+| `*.backup`, `*.bak` | Backup files |
+| `*.tmp`, `*.temp` | Temporary files |
+| `*.swp`, `*.swo`, `*~` | Editor swap files |
+| `Thumbs.db` | Windows thumbnail cache |
+| `.git`, `.gitignore`, `.gitkeep` | Git files |
+| `*.log` | Log files |
+
+These files will be shown as "ignored" during deploy but won't be uploaded to HubSpot.
 
 ## Troubleshooting
 

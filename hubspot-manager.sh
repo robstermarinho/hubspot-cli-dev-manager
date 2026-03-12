@@ -55,6 +55,42 @@ ACTIVE_PORTAL_CONFIG_LABEL=""
 ACTIVE_PORTAL_CONFIG_KIND=""
 PROJECT_ACCOUNT_OVERRIDE_FILE="${PROJECT_ROOT}/.hsaccount"
 
+# Files to ignore during deploy (glob patterns)
+DEPLOY_IGNORE_PATTERNS=(
+    ".DS_Store"
+    "*.backup"
+    "*.bak"
+    "*.tmp"
+    "*.temp"
+    "*.swp"
+    "*.swo"
+    "*~"
+    "Thumbs.db"
+    ".git"
+    ".gitignore"
+    ".gitkeep"
+    "*.log"
+)
+
+# Check if a file should be ignored during deploy
+should_ignore_file() {
+    local file="$1"
+    local filename
+    filename="$(basename "$file")"
+
+    for pattern in "${DEPLOY_IGNORE_PATTERNS[@]}"; do
+        # Check if pattern matches filename
+        # shellcheck disable=SC2254
+        case "$filename" in
+            $pattern)
+                return 0  # Should ignore
+                ;;
+        esac
+    done
+
+    return 1  # Should not ignore
+}
+
 read_portals_from_file() {
     local source_file="$1"
 
@@ -1059,44 +1095,72 @@ deploy_changes() {
     portal_relative_path="$(to_repo_relative_path "$CURRENT_PORTAL_DIR")"
 
     # Get modified files in the current portal directory
-    local modified_files=()
+    local all_modified_files=()
     while IFS= read -r file; do
         if [ -n "$file" ]; then
-            modified_files+=("$file")
+            all_modified_files+=("$file")
         fi
     done < <(git -C "$PROJECT_ROOT" -c core.quotepath=false diff --name-only -- "$portal_relative_path" 2>/dev/null)
 
     # Also get staged files
     while IFS= read -r file; do
         if [ -n "$file" ]; then
-            # Check if not already in modified_files
+            # Check if not already in all_modified_files
             local already_added=false
-            for existing in "${modified_files[@]}"; do
+            for existing in "${all_modified_files[@]}"; do
                 if [ "$existing" = "$file" ]; then
                     already_added=true
                     break
                 fi
             done
             if [ "$already_added" = false ]; then
-                modified_files+=("$file")
+                all_modified_files+=("$file")
             fi
         fi
     done < <(git -C "$PROJECT_ROOT" -c core.quotepath=false diff --cached --name-only -- "$portal_relative_path" 2>/dev/null)
+
+    # Filter out ignored files
+    local modified_files=()
+    local ignored_files=()
+    for file in "${all_modified_files[@]}"; do
+        if should_ignore_file "$file"; then
+            ignored_files+=("$file")
+        else
+            modified_files+=("$file")
+        fi
+    done
 
     clear_screen
     print_header "Deploy Changes" "Upload modified files to HubSpot"
 
     if [ "${#modified_files[@]}" -eq 0 ]; then
-        echo -e "${YELLOW}No modified files detected in the current portal.${NC}"
+        if [ "${#ignored_files[@]}" -gt 0 ]; then
+            echo -e "${YELLOW}No deployable files detected.${NC}"
+            echo ""
+            echo -e "${CYAN}Ignored files (${#ignored_files[@]}):${NC}"
+            for file in "${ignored_files[@]}"; do
+                echo -e "  ${BLUE}○${NC} $file"
+            done
+        else
+            echo -e "${YELLOW}No modified files detected in the current portal.${NC}"
+        fi
         pause
         return
     fi
 
-    echo -e "${CYAN}Modified files (${#modified_files[@]}):${NC}"
+    echo -e "${CYAN}Files to deploy (${#modified_files[@]}):${NC}"
     echo ""
     for file in "${modified_files[@]}"; do
         echo -e "  ${YELLOW}•${NC} $file"
     done
+
+    if [ "${#ignored_files[@]}" -gt 0 ]; then
+        echo ""
+        echo -e "${BLUE}Ignored files (${#ignored_files[@]}):${NC}"
+        for file in "${ignored_files[@]}"; do
+            echo -e "  ${BLUE}○${NC} $file"
+        done
+    fi
     echo ""
 
     read -r -p "Do you want to deploy these changes? (y/N): " confirm
@@ -1367,11 +1431,11 @@ show_helper() {
                 clear_screen
                 print_header "Path Examples" ""
                 if [ -n "$CURRENT_PORTAL_NAME" ]; then
-                    echo "Remote input: /kaysun/modules/ksn-faq-accordion.module"
-                    echo "Local output: ${CURRENT_PORTAL_DIR}/kaysun/modules/ksn-faq-accordion.module"
+                    echo "Remote input: /starter/modules/accordion.module"
+                    echo "Local output: ${CURRENT_PORTAL_DIR}/starter/modules/accordion.module"
                     echo ""
-                    echo "Remote input: /kaysun/kaysun-theme"
-                    echo "Local output: ${CURRENT_PORTAL_DIR}/kaysun/kaysun-theme"
+                    echo "Remote input: /starter/starter-theme"
+                    echo "Local output: ${CURRENT_PORTAL_DIR}/starter/starter-theme"
                     echo ""
                     echo "Each portal has its own folder: src/{portal-name}-{portal-id}/"
                 else
