@@ -151,3 +151,5 @@ files/
 db/
 .hubspot_downloaded_paths*
 paths-config.json
+.hsaccount
+archived.hubspot.config.yml

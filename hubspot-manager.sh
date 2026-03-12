@@ -1,5 +1,32 @@
 #!/bin/bash
 
+# Check required dependencies
+check_dependencies() {
+    local missing=()
+
+    if ! command -v jq &> /dev/null; then
+        missing+=("jq")
+    fi
+
+    if ! command -v hs &> /dev/null; then
+        missing+=("hs (HubSpot CLI)")
+    fi
+
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo -e "\033[0;31mError: Missing required dependencies:\033[0m"
+        for dep in "${missing[@]}"; do
+            echo "  - $dep"
+        done
+        echo ""
+        echo "Install with:"
+        echo "  brew install jq              # for jq"
+        echo "  npm install -g @hubspot/cli  # for HubSpot CLI"
+        exit 1
+    fi
+}
+
+check_dependencies
+
 # Menu colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -10,9 +37,12 @@ WHITE='\033[1;37m'
 NC='\033[0m' # No Color
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="${PROJECT_ROOT}/hubspot.config.yml"
+LEGACY_CONFIG_FILE="${PROJECT_ROOT}/hubspot.config.yml"
+ARCHIVED_CONFIG_FILE="${PROJECT_ROOT}/archived.hubspot.config.yml"
+GLOBAL_CONFIG_FILE="${HOME}/.hscli/config.yml"
 PATHS_CONFIG_FILE="${PROJECT_ROOT}/paths-config.json"
 DB_DIR="${PROJECT_ROOT}/db"
+DEPLOY_HISTORY_FILE="${DB_DIR}/deploy-history.json"
 LOCAL_BASE_DIR="${PROJECT_ROOT}/src"
 SELECTED_INDEX=0
 SELECTED_PATH=""
@@ -20,35 +50,40 @@ CURRENT_PORTAL_NAME=""
 CURRENT_PORTAL_ID=""
 CURRENT_PORTAL_DIR=""
 CURRENT_PORTAL_KEY=""
+ACTIVE_PORTAL_CONFIG_FILE=""
+ACTIVE_PORTAL_CONFIG_LABEL=""
+ACTIVE_PORTAL_CONFIG_KIND=""
+PROJECT_ACCOUNT_OVERRIDE_FILE="${PROJECT_ROOT}/.hsaccount"
 
-read_portals_from_config() {
+read_portals_from_file() {
+    local source_file="$1"
+
     PORTAL_NAMES=()
     PORTAL_IDS=()
 
-    if [ ! -f "$CONFIG_FILE" ]; then
-        echo -e "${RED}hubspot.config.yml not found!${NC}"
+    if [ ! -f "$source_file" ]; then
         return 1
     fi
 
-    local in_portals_section=false
+    local in_accounts_section=false
     local current_name=""
     local current_id=""
 
     while IFS= read -r line || [ -n "$line" ]; do
-        if [[ "$line" =~ ^portals: ]]; then
-            in_portals_section=true
+        if [[ "$line" =~ ^(portals|accounts): ]]; then
+            in_accounts_section=true
             continue
         fi
 
-        if [ "$in_portals_section" = true ]; then
+        if [ "$in_accounts_section" = true ]; then
             if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*name:[[:space:]]*(.+)$ ]]; then
                 current_name="${BASH_REMATCH[1]}"
                 current_name="$(echo "$current_name" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             elif [[ "$line" =~ ^[[:space:]]*name:[[:space:]]*(.+)$ ]]; then
                 current_name="${BASH_REMATCH[1]}"
                 current_name="$(echo "$current_name" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            elif [[ "$line" =~ ^[[:space:]]*portalId:[[:space:]]*(.+)$ ]]; then
-                current_id="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ ^[[:space:]]*(portalId|accountId):[[:space:]]*(.+)$ ]]; then
+                current_id="${BASH_REMATCH[2]}"
                 current_id="$(echo "$current_id" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 
                 if [ -n "$current_name" ] && [ -n "$current_id" ]; then
@@ -58,17 +93,65 @@ read_portals_from_config() {
                     current_id=""
                 fi
             elif [[ "$line" =~ ^[^[:space:]] ]] && [[ ! "$line" =~ ^[[:space:]]*- ]]; then
-                in_portals_section=false
+                in_accounts_section=false
             fi
         fi
-    done < "$CONFIG_FILE"
+    done < "$source_file"
 
-    if [ "${#PORTAL_NAMES[@]}" -eq 0 ]; then
-        echo -e "${RED}No portals found in hubspot.config.yml${NC}"
+    [ "${#PORTAL_NAMES[@]}" -gt 0 ]
+}
+
+read_portals_from_config() {
+    if read_portals_from_file "$GLOBAL_CONFIG_FILE"; then
+        ACTIVE_PORTAL_CONFIG_FILE="$GLOBAL_CONFIG_FILE"
+        ACTIVE_PORTAL_CONFIG_LABEL="global config (~/.hscli/config.yml)"
+        ACTIVE_PORTAL_CONFIG_KIND="global"
+        return 0
+    fi
+
+    if read_portals_from_file "$LEGACY_CONFIG_FILE"; then
+        ACTIVE_PORTAL_CONFIG_FILE="$LEGACY_CONFIG_FILE"
+        ACTIVE_PORTAL_CONFIG_LABEL="legacy project config (hubspot.config.yml)"
+        ACTIVE_PORTAL_CONFIG_KIND="legacy"
+        return 0
+    fi
+
+    if read_portals_from_file "$ARCHIVED_CONFIG_FILE"; then
+        ACTIVE_PORTAL_CONFIG_FILE="$ARCHIVED_CONFIG_FILE"
+        ACTIVE_PORTAL_CONFIG_LABEL="archived project config (archived.hubspot.config.yml)"
+        ACTIVE_PORTAL_CONFIG_KIND="legacy"
+        return 0
+    fi
+
+    ACTIVE_PORTAL_CONFIG_FILE=""
+    ACTIVE_PORTAL_CONFIG_LABEL=""
+    ACTIVE_PORTAL_CONFIG_KIND=""
+    echo -e "${RED}No HubSpot accounts found in ~/.hscli/config.yml or local legacy config files.${NC}"
+    return 1
+}
+
+create_project_account_override() {
+    if [ -z "$CURRENT_PORTAL_ID" ]; then
         return 1
     fi
 
-    return 0
+    printf "%s\n" "$CURRENT_PORTAL_ID" > "$PROJECT_ACCOUNT_OVERRIDE_FILE"
+}
+
+hs_cms() {
+    local subcommand="$1"
+    shift
+    local cmd=(hs cms "$subcommand" "$@")
+
+    if [ "$ACTIVE_PORTAL_CONFIG_KIND" = "legacy" ] && [ -f "$ACTIVE_PORTAL_CONFIG_FILE" ]; then
+        cmd+=(--config "$ACTIVE_PORTAL_CONFIG_FILE")
+    fi
+
+    if [ -n "$CURRENT_PORTAL_ID" ]; then
+        cmd+=(--account "$CURRENT_PORTAL_ID")
+    fi
+
+    "${cmd[@]}"
 }
 
 add_new_portal() {
@@ -79,33 +162,38 @@ add_new_portal() {
     echo -e "${YELLOW}Follow the instructions to authenticate your portal.${NC}"
     echo ""
 
-    # Check if this is the first setup (no HubSpot config exists)
-    local hs_config_dir="${HOME}/.hubspot"
-    local hs_config_file="${hs_config_dir}/config"
-    local is_first_setup=false
-    local auth_command="hs auth"
+    # Newer HubSpot CLI versions require `hs account auth` when using the
+    # global account config. Fall back to `hs auth` only for older CLIs.
+    local auth_command="hs account auth"
+    local auth_label="'hs account auth'"
+    local using_legacy_auth=false
 
-    if [ ! -f "$hs_config_file" ] && [ ! -f "${CONFIG_FILE}" ]; then
-        is_first_setup=true
-        auth_command="hs account auth"
-        echo -e "${YELLOW}First time setup detected. Using 'hs account auth'...${NC}"
-        echo ""
+    if ! hs account auth --help > /dev/null 2>&1; then
+        auth_command="hs auth"
+        auth_label="'hs auth'"
+        using_legacy_auth=true
     fi
+
+    echo -e "${CYAN}Using ${auth_label}.${NC}"
+    echo ""
 
     if eval "$auth_command"; then
         echo ""
         echo -e "${GREEN}Portal authenticated successfully!${NC}"
         echo ""
-        echo -e "${CYAN}Don't forget to add the portal configuration to hubspot.config.yml${NC}"
-        echo -e "${CYAN}with the portal name and ID.${NC}"
+        echo -e "${CYAN}The account should now be available in the global HubSpot CLI config.${NC}"
+        echo -e "${CYAN}If it does not appear, check ~/.hscli/config.yml and authenticate again.${NC}"
         pause
         return 0
     else
         echo ""
         echo -e "${RED}Authentication failed.${NC}"
 
-        # If first setup failed, provide helpful message
-        if [ "$is_first_setup" = true ]; then
+        if [ "$using_legacy_auth" = true ]; then
+            echo ""
+            echo -e "${YELLOW}Your HubSpot CLI looks older and is using the legacy auth flow.${NC}"
+            echo -e "${YELLOW}If authentication keeps failing, update the CLI: npm install -g @hubspot/cli${NC}"
+        else
             echo ""
             echo -e "${YELLOW}Troubleshooting tips:${NC}"
             echo "1. Make sure you have the HubSpot CLI installed: npm install -g @hubspot/cli"
@@ -138,7 +226,8 @@ select_portal() {
                     :
                 else
                     echo ""
-                    echo -e "${YELLOW}Please add the portal to hubspot.config.yml and restart.${NC}"
+                    echo -e "${YELLOW}No account was detected after authentication.${NC}"
+                    echo -e "${YELLOW}Check ~/.hscli/config.yml (or your legacy config) and restart.${NC}"
                     pause
                     return 1
                 fi
@@ -192,11 +281,15 @@ select_portal() {
     print_header "Loading Portal" ""
     echo -e "${CYAN}Switching to portal: ${CURRENT_PORTAL_NAME}...${NC}"
 
-    # Set the HubSpot CLI to use this portal
-    if hs accounts use "$CURRENT_PORTAL_NAME" >/dev/null 2>&1; then
-        echo -e "${GREEN}✓ Portal activated${NC}"
+    echo -e "${GREEN}✓ Account selected${NC}"
+    if create_project_account_override; then
+        echo -e "${GREEN}✓ Project override updated (.hsaccount)${NC}"
     else
-        echo -e "${YELLOW}⚠ Could not activate portal (continuing anyway)${NC}"
+        echo -e "${YELLOW}! Could not create .hsaccount override; using explicit --account flags${NC}"
+    fi
+
+    if [ -n "$ACTIVE_PORTAL_CONFIG_LABEL" ]; then
+        echo -e "${CYAN}Using account source: ${ACTIVE_PORTAL_CONFIG_LABEL}${NC}"
     fi
 
     echo -e "${CYAN}Initializing workspace...${NC}"
@@ -366,6 +459,226 @@ save_downloaded_path() {
     fi
 }
 
+delete_saved_path() {
+    local remote_path="$1"
+
+    if [ ! -f "$PATHS_CONFIG_FILE" ]; then
+        return 1
+    fi
+
+    # Remove path from portal's paths array
+    jq ".portals[\"$CURRENT_PORTAL_KEY\"].paths = (.portals[\"$CURRENT_PORTAL_KEY\"].paths | map(select(. != \"$remote_path\")))" "$PATHS_CONFIG_FILE" > "$PATHS_CONFIG_FILE.tmp" && \
+    mv "$PATHS_CONFIG_FILE.tmp" "$PATHS_CONFIG_FILE"
+}
+
+ensure_deploy_history_file() {
+    [ -d "$DB_DIR" ] || mkdir -p "$DB_DIR"
+
+    if [ ! -f "$DEPLOY_HISTORY_FILE" ]; then
+        echo '{"deploys":[]}' > "$DEPLOY_HISTORY_FILE"
+    fi
+}
+
+save_deploy_to_history() {
+    local commit_message="$1"
+    local file_count="$2"
+    local status="$3"
+    shift 3
+    local files=("$@")
+
+    ensure_deploy_history_file
+
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+
+    # Build JSON array of files
+    local files_json="[]"
+    if [ "${#files[@]}" -gt 0 ]; then
+        files_json=$(printf '%s\n' "${files[@]}" | jq -R . | jq -s .)
+    fi
+
+    # Add new deploy entry (keep last 50 entries)
+    jq --arg ts "$timestamp" \
+       --arg portal "$CURRENT_PORTAL_NAME" \
+       --arg portal_id "$CURRENT_PORTAL_ID" \
+       --arg msg "$commit_message" \
+       --arg status "$status" \
+       --argjson count "$file_count" \
+       --argjson files "$files_json" \
+       '.deploys = ([{
+           timestamp: $ts,
+           portal: $portal,
+           portal_id: $portal_id,
+           message: $msg,
+           status: $status,
+           file_count: $count,
+           files: $files
+       }] + .deploys) | .deploys = .deploys[:50]' \
+       "$DEPLOY_HISTORY_FILE" > "$DEPLOY_HISTORY_FILE.tmp" && \
+    mv "$DEPLOY_HISTORY_FILE.tmp" "$DEPLOY_HISTORY_FILE"
+}
+
+show_deploy_history() {
+    ensure_deploy_history_file
+
+    clear_screen
+    print_header "Deploy History" "Last deployments across all portals"
+
+    local total_deploys
+    total_deploys=$(jq '.deploys | length' "$DEPLOY_HISTORY_FILE")
+
+    if [ "$total_deploys" -eq 0 ]; then
+        echo -e "${YELLOW}No deploy history found.${NC}"
+        echo ""
+        echo "Deploy history will appear here after your first deployment."
+        pause
+        return
+    fi
+
+    echo -e "${CYAN}Showing last 10 deployments:${NC}"
+    echo ""
+
+    # Read and display last 10 deploys
+    local i=0
+    while [ $i -lt 10 ] && [ $i -lt "$total_deploys" ]; do
+        local entry
+        entry=$(jq -r ".deploys[$i]" "$DEPLOY_HISTORY_FILE")
+
+        local ts portal msg status file_count
+        ts=$(echo "$entry" | jq -r '.timestamp')
+        portal=$(echo "$entry" | jq -r '.portal')
+        msg=$(echo "$entry" | jq -r '.message')
+        status=$(echo "$entry" | jq -r '.status')
+        file_count=$(echo "$entry" | jq -r '.file_count')
+
+        if [ "$status" = "success" ]; then
+            echo -e "${GREEN}✓${NC} ${WHITE}${ts}${NC}"
+        else
+            echo -e "${RED}✗${NC} ${WHITE}${ts}${NC}"
+        fi
+        echo -e "  ${CYAN}Portal:${NC} ${portal}"
+        echo -e "  ${CYAN}Message:${NC} ${msg}"
+        echo -e "  ${CYAN}Files:${NC} ${file_count}"
+        echo ""
+
+        ((i++))
+    done
+
+    if [ "$total_deploys" -gt 10 ]; then
+        echo -e "${CYAN}... and $((total_deploys - 10)) more entries${NC}"
+        echo ""
+    fi
+
+    echo -e "${BLUE}────────────────────────────────────${NC}"
+    echo ""
+    read -r -p "View details of a specific deploy? (1-$((i)) or N): " view_choice
+
+    if [[ "$view_choice" =~ ^[0-9]+$ ]] && [ "$view_choice" -ge 1 ] && [ "$view_choice" -le "$i" ]; then
+        local idx=$((view_choice - 1))
+        local entry
+        entry=$(jq -r ".deploys[$idx]" "$DEPLOY_HISTORY_FILE")
+
+        clear_screen
+        print_header "Deploy Details" ""
+
+        local ts portal portal_id msg status file_count
+        ts=$(echo "$entry" | jq -r '.timestamp')
+        portal=$(echo "$entry" | jq -r '.portal')
+        portal_id=$(echo "$entry" | jq -r '.portal_id')
+        msg=$(echo "$entry" | jq -r '.message')
+        status=$(echo "$entry" | jq -r '.status')
+        file_count=$(echo "$entry" | jq -r '.file_count')
+
+        echo -e "${WHITE}Timestamp:${NC} ${ts}"
+        echo -e "${WHITE}Portal:${NC} ${portal} (${portal_id})"
+        echo -e "${WHITE}Message:${NC} ${msg}"
+        echo -e "${WHITE}Status:${NC} $([ "$status" = "success" ] && echo -e "${GREEN}Success${NC}" || echo -e "${RED}Partial/Failed${NC}")"
+        echo -e "${WHITE}Files (${file_count}):${NC}"
+        echo ""
+
+        echo "$entry" | jq -r '.files[]' | while read -r file; do
+            echo -e "  ${CYAN}•${NC} $file"
+        done
+
+        pause
+    fi
+}
+
+remove_saved_path_menu() {
+    if ! ensure_downloaded_projects_exist; then
+        return
+    fi
+
+    read_saved_paths
+
+    local options=()
+    local i
+
+    for ((i = 0; i < ${#SAVED_PATHS[@]}; i++)); do
+        options+=("${SAVED_PATHS[$i]}")
+    done
+
+    options+=("Back")
+
+    interactive_menu "Remove Saved Path" "Select a path to remove from the list" "${#SAVED_PATHS[@]}" "${options[@]}"
+
+    # Check if "Back" was selected
+    if [ "$SELECTED_INDEX" -eq "${#SAVED_PATHS[@]}" ]; then
+        return
+    fi
+
+    local selected_path="${SAVED_PATHS[$SELECTED_INDEX]}"
+    local local_path
+    local_path="$(local_path_from_remote "$selected_path")"
+
+    clear_screen
+    print_header "Remove Saved Path" ""
+    echo -e "${YELLOW}Path: ${selected_path}${NC}"
+    echo ""
+    echo "This will remove the path from your saved list."
+    echo ""
+    echo -e "${CYAN}Options:${NC}"
+    echo "  1) Remove from list only (keep local files)"
+    echo "  2) Remove from list AND delete local files"
+    echo "  3) Cancel"
+    echo ""
+
+    read -r -p "Choose an option (1/2/3): " remove_option
+
+    case "$remove_option" in
+        1)
+            delete_saved_path "$selected_path"
+            echo ""
+            echo -e "${GREEN}✓ Path removed from saved list.${NC}"
+            echo -e "${CYAN}Local files kept at: ${local_path}${NC}"
+            ;;
+        2)
+            read -r -p "Are you sure you want to delete local files? (y/N): " confirm_delete
+            if [[ "$confirm_delete" =~ ^[Yy]$ ]]; then
+                delete_saved_path "$selected_path"
+                if [ -e "$local_path" ]; then
+                    rm -rf "$local_path"
+                    echo ""
+                    echo -e "${GREEN}✓ Path removed and local files deleted.${NC}"
+                else
+                    echo ""
+                    echo -e "${GREEN}✓ Path removed from list.${NC}"
+                    echo -e "${YELLOW}Local folder was already missing.${NC}"
+                fi
+            else
+                echo ""
+                echo -e "${CYAN}Operation cancelled.${NC}"
+            fi
+            ;;
+        *)
+            echo ""
+            echo -e "${CYAN}Operation cancelled.${NC}"
+            ;;
+    esac
+
+    pause
+}
+
 download_path() {
     clear_screen
     print_header "Configure New Path Folder" "Target local root: ./src/${CURRENT_PORTAL_KEY}"
@@ -410,7 +723,7 @@ download_path() {
         echo ""
     fi
 
-    if hs cms fetch "$normalized_path" "$local_path" --overwrite; then
+    if hs_cms fetch "$normalized_path" "$local_path" --overwrite; then
         echo ""
         echo -e "${CYAN}Saving path to database...${NC}"
         save_downloaded_path "$normalized_path"
@@ -504,7 +817,7 @@ upgrade_downloaded_path() {
         echo ""
     fi
 
-    if hs cms fetch "$remote_path" "$local_path" --overwrite; then
+    if hs_cms fetch "$remote_path" "$local_path" --overwrite; then
         echo ""
         echo -e "${GREEN}Fetch and update completed successfully.${NC}"
         if is_git_repo; then
@@ -571,7 +884,7 @@ upgrade_all_paths() {
 
         mkdir -p "$(dirname "$local_path")"
 
-        if hs cms fetch "$remote_path" "$local_path" --overwrite; then
+        if hs_cms fetch "$remote_path" "$local_path" --overwrite; then
             echo -e "${GREEN}✓ Updated successfully${NC}"
             ((success_count++))
         else
@@ -633,6 +946,59 @@ upgrade_all_paths() {
     pause
 }
 
+check_and_offer_deploy_after_watch() {
+    local portal_relative_path
+    portal_relative_path="$(to_repo_relative_path "$CURRENT_PORTAL_DIR")"
+
+    # Get modified files (unstaged)
+    local modified_files=()
+    while IFS= read -r file; do
+        if [ -n "$file" ]; then
+            modified_files+=("$file")
+        fi
+    done < <(git -C "$PROJECT_ROOT" -c core.quotepath=false diff --name-only -- "$portal_relative_path" 2>/dev/null)
+
+    # Also get staged files
+    while IFS= read -r file; do
+        if [ -n "$file" ]; then
+            local already_added=false
+            for existing in "${modified_files[@]}"; do
+                if [ "$existing" = "$file" ]; then
+                    already_added=true
+                    break
+                fi
+            done
+            if [ "$already_added" = false ]; then
+                modified_files+=("$file")
+            fi
+        fi
+    done < <(git -C "$PROJECT_ROOT" -c core.quotepath=false diff --cached --name-only -- "$portal_relative_path" 2>/dev/null)
+
+    if [ "${#modified_files[@]}" -eq 0 ]; then
+        echo -e "${CYAN}No pending changes detected.${NC}"
+        pause
+        return
+    fi
+
+    echo ""
+    echo -e "${YELLOW}═══════════════════════════════════${NC}"
+    echo -e "${YELLOW}Pending changes detected (${#modified_files[@]} file(s)):${NC}"
+    echo ""
+    for file in "${modified_files[@]}"; do
+        echo -e "  ${CYAN}•${NC} $file"
+    done
+    echo ""
+
+    read -r -p "Do you want to deploy your latest changes? (y/N): " should_deploy
+
+    if [[ "$should_deploy" =~ ^[Yy]$ ]]; then
+        deploy_changes
+    else
+        echo -e "${CYAN}Deploy skipped.${NC}"
+        pause
+    fi
+}
+
 watch_downloaded_path() {
     if ! ensure_downloaded_projects_exist; then
         return
@@ -661,11 +1027,17 @@ watch_downloaded_path() {
     echo -e "${YELLOW}Press Ctrl+C to stop.${NC}"
     echo ""
 
-    hs cms watch "$local_path" "$remote_path"
+    hs_cms watch "$local_path" "$remote_path"
 
     echo ""
     echo -e "${GREEN}Watch stopped.${NC}"
-    pause
+
+    # Check for git changes and offer deploy
+    if is_git_repo; then
+        check_and_offer_deploy_after_watch
+    else
+        pause
+    fi
 }
 
 deploy_changes() {
@@ -782,7 +1154,7 @@ deploy_changes() {
 
         # Capture output for debugging
         local upload_output
-        upload_output=$(hs cms upload "$absolute_file" "$remote_path" 2>&1)
+        upload_output=$(hs_cms upload "$absolute_file" "$remote_path" 2>&1)
         local upload_exit_code=$?
 
         if [ $upload_exit_code -eq 0 ] || echo "$upload_output" | grep -qi "uploaded\|success"; then
@@ -814,6 +1186,9 @@ deploy_changes() {
         else
             echo -e "${RED}Failed to commit changes.${NC}"
         fi
+
+        # Save to deploy history
+        save_deploy_to_history "$commit_message" "${#modified_files[@]}" "success" "${modified_files[@]}"
     else
         echo -e "${YELLOW}Partial deployment: ${uploaded_count}/${#modified_files[@]} files uploaded${NC}"
         echo ""
@@ -825,6 +1200,9 @@ deploy_changes() {
         fi
         echo ""
         echo -e "${YELLOW}Commit skipped due to upload failures.${NC}"
+
+        # Save to deploy history (partial)
+        save_deploy_to_history "$commit_message" "$uploaded_count" "partial" "${modified_files[@]}"
     fi
 
     pause
@@ -974,7 +1352,7 @@ show_helper() {
             0)
                 clear_screen
                 print_header "Quick Start" ""
-                echo "1. Select a portal from hubspot.config.yml"
+                echo "1. Select a portal from the HubSpot CLI account list."
                 echo "2. Select 'Configure new path folder'."
                 echo "3. Input a HubSpot remote path."
                 if [ -n "$CURRENT_PORTAL_DIR" ]; then
@@ -1004,7 +1382,7 @@ show_helper() {
             2)
                 clear_screen
                 print_header "Flow Overview" ""
-                echo "1. Select a portal (from hubspot.config.yml)"
+                echo "1. Select a portal (from ~/.hscli/config.yml or a legacy project config)"
                 echo "   Each portal has its own folder and saved paths."
                 echo ""
                 echo "2. Configure new path folder:"
@@ -1019,7 +1397,13 @@ show_helper() {
                 echo "5. Deploy changes:"
                 echo "   Upload modified files to HubSpot and commit changes."
                 echo ""
-                echo "6. Change portal:"
+                echo "6. Deploy history:"
+                echo "   View past deployments with details and files."
+                echo ""
+                echo "7. Remove saved path:"
+                echo "   Remove a path from your list (optionally delete local files)."
+                echo ""
+                echo "8. Change portal:"
                 echo "   Switch to work with a different HubSpot portal."
                 pause
                 ;;
@@ -1048,6 +1432,8 @@ main() {
         "⬇️  Fetch and Update Local"
         "👀 Watch changes"
         "🚀 Deploy changes"
+        "📜 Deploy history"
+        "🗑️  Remove saved path"
         "🔄 Change Portal"
         "❓ Helper"
         "👋 Exit"
@@ -1058,7 +1444,7 @@ main() {
         interactive_menu \
             "HubSpot Path Manager" \
             "Saved paths: ${#SAVED_PATHS[@]}" \
-            "4" \
+            "6" \
             "${menu_options[@]}"
 
         case "$SELECTED_INDEX" in
@@ -1075,16 +1461,22 @@ main() {
                 deploy_changes
                 ;;
             4)
+                show_deploy_history
+                ;;
+            5)
+                remove_saved_path_menu
+                ;;
+            6)
                 if ! select_portal; then
                     clear_screen
                     echo -e "${GREEN}Bye.${NC}"
                     exit 0
                 fi
                 ;;
-            5)
+            7)
                 show_helper
                 ;;
-            6)
+            8)
                 clear_screen
                 echo -e "${GREEN}Bye.${NC}"
                 exit 0
