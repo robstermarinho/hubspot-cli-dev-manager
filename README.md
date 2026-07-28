@@ -1,5 +1,7 @@
 # HubSpot Manager
 
+> **⚠️ Archived / no longer maintained.** Use [hs-dev-manager](https://github.com/robstermarinho/hs-dev-manager) instead — better option, actively maintained.
+
 A command-line tool for managing HubSpot CMS files locally. Download, watch, and deploy HubSpot Design Manager assets with an interactive terminal interface.
 
 ## Purpose
